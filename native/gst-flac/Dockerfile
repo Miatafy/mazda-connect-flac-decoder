@@ -30,7 +30,12 @@ RUN sh /build/build-sdk.sh glib
 RUN sh /build/build-sdk.sh gstreamer
 RUN sh /build/build-sdk.sh base
 RUN sh /build/build-sdk.sh flac
-COPY configure-good.sh /build/
+# Applies mfyflacparse.patch (configure-good.sh). A separate layer keeps the
+# SDK layers above cached.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends patch=2.7.5-1+deb9u2 && \
+    rm -rf /var/lib/apt/lists/*
+COPY configure-good.sh mfyflacparse.patch /build/
 RUN sh /build/configure-good.sh
 
 WORKDIR /repo/native/gst-flac

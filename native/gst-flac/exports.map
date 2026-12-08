@@ -1,0 +1,8 @@
+/* Dynamic exports of libgstflac.so: GStreamer needs only the plugin
+ * descriptor. Everything else (the element get_type functions, including the
+ * parser's gst_flac_parse_get_type, which the firmware's audioparsers plugin
+ * also defines) stays local. */
+{
+	global: gst_plugin_desc;
+	local: *;
+};

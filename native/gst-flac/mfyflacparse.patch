@@ -1,0 +1,137 @@
+mfyflacparse.patch: changes to gst-plugins-good 0.10.30 for Miatafy ScreenTune
+Date: 2026-12-08
+License: LGPL-2.1-or-later, as the files it modifies.
+
+Applied by configure-good.sh to the pinned, unmodified tarball
+(gst-plugins-good-0.10.30.tar.bz2, see sources.sha256) with `patch -p1`.
+It adds the element `mfyflacparse` to libgstflac.so: gst-plugins-good's own
+flacparse (gst/audioparsers) with three changes, so Mazda's media_player,
+which puts a capsfilter with `audio/x-flac, framed=TRUE, ...` in front of
+its configured FLAC parser, can link and play FLAC files.
+
+1. gstflacparse.c, sink template: `audio/x-flac, framed=false` becomes
+   `audio/x-flac`. media_player's capsfilter output is framed=TRUE, so the
+   stock template refuses the link. The parser still frames the byte
+   stream itself.
+2. gstflacparse.c/.h, type name: GST_BOILERPLATE registers "MfyFlacParse"
+   (a typedef of the same struct) instead of "GstFlacParse", and the debug
+   category is "mfyflacparse". The firmware's libgstaudioparsers.so
+   registers GstFlacParse and can be loaded in the same process; GObject
+   refuses a second type with that name. The C functions keep their names;
+   the link exports only gst_plugin_desc (see Makefile), so they cannot
+   clash either.
+3. gstflacparse.c, gst_flac_parse_frame_is_valid: `size <= min_framesize`
+   becomes `size < min_framesize && !draining`. At EOS the last frame is
+   often exactly the stream's minimum frame size (it is the shortest);
+   stock asks for more data that never comes and drops it, losing the end
+   of every track.
+4. ext/flac/gstflac.c: registers mfyflacparse with GST_RANK_NONE, so it is
+   used only when named (as media_player's race_mp_config.xml does) and is
+   never autoplugged in place of the firmware's flacparse.
+
+Each modified file also gets a notice of the change and its date
+(LGPL-2.1 section 2a).
+
+diff -ruN a/ext/flac/gstflac.c b/ext/flac/gstflac.c
+--- a/ext/flac/gstflac.c
++++ b/ext/flac/gstflac.c
+@@ -1,3 +1,7 @@
++/*
++ * Modified for Miatafy ScreenTune on 2026-12-08: also registers the
++ * mfyflacparse element (gst/audioparsers/gstflacparse.c).
++ */
+ /* GStreamer
+  * Copyright (C) <1999> Erik Walthinsen <omega@cse.ogi.edu>
+  *
+@@ -24,6 +28,7 @@
+ #include "gstflacenc.h"
+ #include "gstflacdec.h"
+ #include "gstflactag.h"
++#include "gstflacparse.h"
+ 
+ #include <gst/tag/tag.h>
+ #include <gst/gst-i18n-plugin.h>
+@@ -46,6 +51,10 @@
+     return FALSE;
+   if (!gst_element_register (plugin, "flactag", GST_RANK_PRIMARY,
+           gst_flac_tag_get_type ()))
++    return FALSE;
++  /* Rank NONE: used only when named, never autoplugged over flacparse. */
++  if (!gst_element_register (plugin, "mfyflacparse", GST_RANK_NONE,
++          GST_TYPE_FLAC_PARSE))
+     return FALSE;
+ 
+   gst_tag_register_musicbrainz_tags ();
+diff -ruN a/gst/audioparsers/gstflacparse.c b/gst/audioparsers/gstflacparse.c
+--- a/gst/audioparsers/gstflacparse.c
++++ b/gst/audioparsers/gstflacparse.c
+@@ -1,3 +1,10 @@
++/*
++ * Modified for Miatafy ScreenTune on 2026-12-08 (see native/gst-flac/README.md
++ * and mfyflacparse.patch): registered as the separate element "mfyflacparse"
++ * with GType name "MfyFlacParse"; sink caps relaxed to plain audio/x-flac so
++ * Mazda's media_player can link it after its framed=TRUE capsfilter; the final
++ * frame of a stream is no longer dropped at EOS.
++ */
+ /* GStreamer
+  *
+  * Copyright (C) 2008 Sebastian Dröge <sebastian.droege@collabora.co.uk>.
+@@ -181,7 +188,7 @@
+ static GstStaticPadTemplate sink_factory = GST_STATIC_PAD_TEMPLATE ("sink",
+     GST_PAD_SINK,
+     GST_PAD_ALWAYS,
+-    GST_STATIC_CAPS ("audio/x-flac, framed = (boolean) false")
++    GST_STATIC_CAPS ("audio/x-flac")
+     );
+ 
+ static void gst_flac_parse_finalize (GObject * object);
+@@ -199,7 +206,7 @@
+ static GstFlowReturn gst_flac_parse_pre_push_frame (GstBaseParse * parse,
+     GstBaseParseFrame * frame);
+ 
+-GST_BOILERPLATE (GstFlacParse, gst_flac_parse, GstBaseParse,
++GST_BOILERPLATE (MfyFlacParse, gst_flac_parse, GstBaseParse,
+     GST_TYPE_BASE_PARSE);
+ 
+ static void
+@@ -217,7 +224,7 @@
+       "Parses audio with the FLAC lossless audio codec",
+       "Sebastian Dröge <sebastian.droege@collabora.co.uk>");
+ 
+-  GST_DEBUG_CATEGORY_INIT (flacparse_debug, "flacparse", 0,
++  GST_DEBUG_CATEGORY_INIT (flacparse_debug, "mfyflacparse", 0,
+       "Flac parser element");
+ }
+ 
+@@ -577,7 +584,7 @@
+   data = GST_BUFFER_DATA (buffer);
+   size = GST_BUFFER_SIZE (buffer);
+ 
+-  if (size <= flacparse->min_framesize)
++  if (size < flacparse->min_framesize && !GST_BASE_PARSE_DRAINING (flacparse))
+     goto need_more;
+ 
+   header_ret =
+diff -ruN a/gst/audioparsers/gstflacparse.h b/gst/audioparsers/gstflacparse.h
+--- a/gst/audioparsers/gstflacparse.h
++++ b/gst/audioparsers/gstflacparse.h
+@@ -1,3 +1,7 @@
++/*
++ * Modified for Miatafy ScreenTune on 2026-12-08: added the MfyFlacParse
++ * aliases used as the registered GType name (see gstflacparse.c).
++ */
+ /* GStreamer
+  *
+  * Copyright (C) 2008 Sebastian Dröge <sebastian.droege@collabora.co.uk>.
+@@ -39,6 +43,11 @@
+ 
+ typedef struct _GstFlacParse GstFlacParse;
+ typedef struct _GstFlacParseClass GstFlacParseClass;
++
++/* Registered type name; must differ from the firmware's own GstFlacParse,
++ * which can be loaded in the same process. */
++typedef GstFlacParse MfyFlacParse;
++typedef GstFlacParseClass MfyFlacParseClass;
+ 
+ typedef enum {
+   GST_FLAC_PARSE_STATE_INIT,

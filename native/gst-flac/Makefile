@@ -1,4 +1,5 @@
-# GStreamer 0.10 FLAC decoder plugin for Mazda Connect 74.00.324A.
+# GStreamer 0.10 FLAC decoder plugin for Mazda Connect 74.00.324A
+# (flacdec, flacenc, flactag, and the mfyflacparse parser for media_player).
 #
 #   make             fetch + verify sources, build the pinned ARMv5/soft-float
 #                    builder image, build the plugin, check it, and install it
@@ -35,7 +36,7 @@ CC       ?= cc
 STRIP    ?= strip
 OBJCOPY  ?= objcopy
 
-PLUGIN_SRCS = gstflac.c gstflacdec.c gstflacenc.c gstflactag.c
+PLUGIN_SRCS = gstflac.c gstflacdec.c gstflacenc.c gstflactag.c gstflacparse.c
 PLUGIN_OBJS = $(addprefix $(BUILDDIR)/,$(PLUGIN_SRCS:.c=.o))
 
 # Same ABI as the mfy-relay helpers: Debian armel (ARMv5TE), soft float.
@@ -46,9 +47,11 @@ PKG_CFLAGS = $(shell PKG_CONFIG_PATH=$(SDK)/lib/pkgconfig:$(FLAC)/lib/pkgconfig 
 
 # Link against the firmware's own libraries (symlinked into $(FWLIB)), and
 # against libFLAC statically with its symbols kept local to the plugin.
+# exports.map exports only gst_plugin_desc.
 FW_LIBS = gsttag-0.10 gstaudio-0.10 gstbase-0.10 gstreamer-0.10 gobject-2.0 glib-2.0
 LDFLAGS_TARGET = -shared -Wl,-soname,libgstflac.so -Wl,--as-needed \
 	-Wl,--exclude-libs,ALL -Wl,-z,defs -Wl,--hash-style=both \
+	-Wl,--version-script,exports.map \
 	-Wl,-rpath-link,$(TARGET_ROOTFS)/usr/lib:$(TARGET_ROOTFS)/lib
 
 .PHONY: all fetch docker-builder docker-cross artifact-check plugin \
@@ -91,7 +94,7 @@ $(BUILDDIR) $(FWLIB):
 $(BUILDDIR)/%.o: $(GOOD)/%.c | $(BUILDDIR)
 	$(CC) $(CFLAGS_TARGET) -DHAVE_CONFIG_H -I$(GOOD) $(PKG_CFLAGS) -c $< -o $@
 
-plugin: $(PLUGIN_OBJS) | $(FWLIB)
+plugin: $(PLUGIN_OBJS) exports.map | $(FWLIB)
 	@for l in $(FW_LIBS); do f=$(TARGET_ROOTFS)/usr/lib/lib$$l.so.0; \
 		test -e $$f || { echo "error: missing $$f" >&2; exit 1; }; \
 		ln -sf $$f $(FWLIB)/lib$$l.so; done
@@ -112,29 +115,48 @@ artifact-check-existing:
 	readelf -d $$f | grep -q 'Library soname: \[libgstflac.so\]' || { echo "error: soname" >&2; exit 1; }; \
 	if readelf --dyn-syms -W $$f | awk '$$7 != "UND"' | grep -q ' FLAC__'; then \
 		echo "error: libFLAC symbols are exported" >&2; exit 1; fi; \
-	readelf --dyn-syms -W $$f | awk '$$7 != "UND"' | grep -q ' gst_plugin_desc$$' || { \
-		echo "error: gst_plugin_desc not exported" >&2; exit 1; }; \
+	exports=$$(readelf --dyn-syms -W $$f | \
+		awk '$$1 ~ /^[0-9]+:$$/ && $$7 != "UND" && $$4 != "SECTION" && $$8 != "" { print $$8 }' | tr '\n' ' '); \
+	[ "$$exports" = "gst_plugin_desc " ] || { \
+		echo "error: exports must be only gst_plugin_desc, got: $$exports" >&2; exit 1; }; \
+	if strings $$f | grep -qx 'GstFlacParse'; then \
+		echo "error: GType GstFlacParse would collide with the firmware's flacparse" >&2; exit 1; fi; \
+	for s in MfyFlacParse mfyflacparse flacdec flacenc flactag; do \
+		strings $$f | grep -qx $$s || { echo "error: $$s not in plugin" >&2; exit 1; }; done; \
 	strings $$f | grep -qx 'FLAC 1.5.0' || strings $$f | grep -q 'libFLAC 1.5.0' || { \
 		echo "error: static libFLAC 1.5.0 not found in plugin" >&2; exit 1; }; \
 	sh ./check-symbols.sh $$f $(TARGET_ROOTFS); \
-	echo "gst-flac artifact: ARM EABI5 soft-float ET_DYN, stripped, no libFLAC.so, v74 symbols OK"
+	echo "gst-flac artifact: ARM EABI5 soft-float ET_DYN, stripped, exports only gst_plugin_desc, no libFLAC.so, v74 symbols OK"
 
 # Load and run the plugin with the firmware's own loader, gst-launch-0.10 and
 # GStreamer/glib libraries (emulated). Lossless round trips at 16-bit/44.1 kHz
 # and 24-bit/96 kHz: audiotestsrc -> raw file + flacenc; flacdec -> raw; cmp.
+# The same files through media_player's chain (typefind, queue, its framed=TRUE
+# capsfilter, mfyflacparse, flacdec) must also match, with the firmware's
+# flacparse loaded in the same process; the firmware's flacparse in that chain
+# must fail to link.
 FW_RUN = LD_BIND_NOW=1 GST_REGISTRY_FORK=no GST_REGISTRY=$(RT)/registry.bin \
 	GST_PLUGIN_SYSTEM_PATH=$(RT)/plugins GST_PLUGIN_PATH= \
 	$(TARGET_ROOTFS)/lib/ld-linux.so.3 \
 	--library-path $(TARGET_ROOTFS)/lib:$(TARGET_ROOTFS)/usr/lib
 RT = /tmp/gst-flac-runtime
+# The capsfilter media_player 74.00.324A puts in front of its FLAC parser.
+MP_CAPS = audio/x-flac, endianness=1234, framed=TRUE, signed=TRUE, width=16, depth=16, rate=44100, channels=2
 runtime-test:
 	rm -rf $(RT) && mkdir -p $(RT)/plugins
 	cp $(BUILDDIR)/libgstflac.so $(RT)/plugins/
-	for p in coreelements audiotestsrc audioconvert; do \
+	for p in coreelements audiotestsrc audioconvert typefindfunctions audioparsers coreindexers; do \
 		ln -s $(TARGET_ROOTFS)/usr/lib/gstreamer-0.10/libgst$$p.so $(RT)/plugins/; done
 	$(FW_RUN) $(TARGET_ROOTFS)/usr/bin/gst-inspect-0.10 flacdec > $(RT)/inspect.txt
 	grep -q 'libFLAC\|FLAC' $(RT)/inspect.txt
 	grep -E 'Version|Source module|Long name' $(RT)/inspect.txt
+	$(FW_RUN) $(TARGET_ROOTFS)/usr/bin/gst-inspect-0.10 flac > $(RT)/plugin.txt
+	for e in flacdec flacenc flactag mfyflacparse; do \
+		grep -q "^  $$e:" $(RT)/plugin.txt || { cat $(RT)/plugin.txt; \
+			echo "error: $$e not registered" >&2; exit 1; }; done
+	$(FW_RUN) $(TARGET_ROOTFS)/usr/bin/gst-inspect-0.10 mfyflacparse > $(RT)/parse.txt
+	grep -q 'Rank:.*none (0)' $(RT)/parse.txt
+	echo "plugin flac: flacdec flacenc flactag mfyflacparse (rank none)"
 	set -e; for fmt in 16:16:44100 24:32:96000; do \
 		d=$${fmt%%:*}; r=$${fmt##*:}; w=$${fmt#*:}; w=$${w%%:*}; \
 		$(FW_RUN) $(TARGET_ROOTFS)/usr/bin/gst-launch-0.10 -q \
@@ -149,7 +171,22 @@ runtime-test:
 		test -s $(RT)/in-$$d.raw; \
 		cmp $(RT)/in-$$d.raw $(RT)/out-$$d.raw; \
 		echo "round trip $$d-bit/$$r Hz: $$(wc -c < $(RT)/in-$$d.raw) bytes identical"; \
+		$(FW_RUN) $(TARGET_ROOTFS)/usr/bin/gst-launch-0.10 -q \
+			filesrc location=$(RT)/t-$$d.flac ! typefind ! queue ! \
+			capsfilter caps="$(MP_CAPS)" ! mfyflacparse ! flacdec ! \
+			filesink location=$(RT)/mp-$$d.raw \
+			filesrc location=$(RT)/t-$$d.flac ! flacparse ! flacdec ! fakesink; \
+		cmp $(RT)/in-$$d.raw $(RT)/mp-$$d.raw; \
+		echo "media_player chain (mfyflacparse, firmware flacparse loaded too) $$d-bit/$$r Hz: identical"; \
+		if $(FW_RUN) $(TARGET_ROOTFS)/usr/bin/gst-launch-0.10 -q \
+			filesrc location=$(RT)/t-$$d.flac ! typefind ! queue ! \
+			capsfilter caps="$(MP_CAPS)" ! flacparse ! flacdec ! fakesink \
+			>$(RT)/neg.txt 2>&1; then \
+			echo "error: firmware flacparse linked after framed=TRUE caps" >&2; exit 1; fi; \
+		grep -q "could not link capsfilter.* to flacparse" $(RT)/neg.txt; \
+		rm -f $(RT)/*-$$d.raw; \
 	done
+	echo "firmware flacparse after media_player's framed=TRUE capsfilter: link refused (expected)"
 	rm -rf $(RT)
 
 clean:
